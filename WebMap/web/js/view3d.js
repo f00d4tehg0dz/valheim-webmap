@@ -6,8 +6,10 @@
 //
 // World -> scene: X = x, Y = height, Z = -z (Valheim's north is -Z here).
 // Terrain is a quadtree of tiles: the finest zoom near the camera target,
-// coarser rings further out, a coarse tile hidden once all four of its
-// children are loaded.
+// coarser rings further out. Each tile is four quadrant meshes, and a quadrant
+// is hidden as soon as the child tile over it is loaded, so a coarse and a fine
+// surface never overlap (close-zoom tiles under the fog never exist, so waiting
+// for all four children left the coarse tile drawn through the fine ones).
 
 import * as THREE from 'three';
 import { MapControls } from 'three/addons/controls/MapControls.js';
@@ -18,6 +20,7 @@ import { materialColors, colors as iconColors } from './icons.js';
 import { layerState } from './layerstate.js';
 import { WORLD_HALF, MAX_ZOOM, TILE, metersPerPixel, chunkOf } from './crs.js';
 import { fetchTerrarium } from './png.js';
+import { on } from './net.js';
 
 const RINGS = [                   // zoom -> load within this distance of the target (metres)
   { z: 7, dist: 720, segs: 128 },
@@ -28,6 +31,9 @@ const RINGS = [                   // zoom -> load within this distance of the ta
 // objects, buildings and trees only go as far as the full-detail terrain ring: on the coarser rings
 // the hills are smoothed and anything standing on them floats or sinks
 const STRUCT_DIST = 700, VEG_DIST = 700, MARKER_DIST = 2500, OBJ_DIST = 700;
+// a terrain tile that failed to load (not rendered yet, or caught mid-rewrite) is asked for again
+// after this long, doubling per failure up to the cap; a "tiles rendered" push retries it at once
+const RETRY_MS = 15000, RETRY_MAX_MS = 300000;
 
 const VEG = {   // kind -> [crownRadius, height, color, shape]  (mirrors Palette.cs)
   1: [4.5, 12, '#568a3a', 'sphere'], 2: [3.0, 16, '#2c5234', 'cone'], 3: [3.0, 10, '#383e28', 'sphere'], 4: [4.0, 14, '#4a6870', 'sphere'],
@@ -119,6 +125,8 @@ export class View3D {
     prefabs.onChange(() => { this.models.clear(); for (const k of this.objChunks.keys()) this.dropObjects(k); this.scheduleUpdate(); });
     objectFilter.onChange(() => { for (const k of this.objChunks.keys()) this.dropObjects(k); this.scheduleUpdate(); });
     markerStore.onChange(() => this.rebuildMarkers());
+    // the server rendered some tiles: any of ours that failed to load can be had now
+    on('tiles', (f) => { if (f.keys && f.keys.length) this.retryTiles(new Set(f.keys), true); });
     window.addEventListener('resize', () => this.resize());
     // a click (not a drag) on a player's figure reports it
     this.raycaster = new THREE.Raycaster();
@@ -163,7 +171,8 @@ export class View3D {
     const r = this.canvas.getBoundingClientRect();
     const ndc = new THREE.Vector2(((clientX - r.left) / r.width) * 2 - 1, -((clientY - r.top) / r.height) * 2 + 1);
     this.raycaster.setFromCamera(ndc, this.camera);
-    const ground = [...this.terrain.values()].filter((t) => t.mesh && t.mesh.visible).map((t) => t.mesh);
+    const ground = [];
+    for (const t of this.terrain.values()) if (t.quads) for (const q of t.quads) if (q.visible) ground.push(q);
     const hit = this.raycaster.intersectObjects(ground, false)[0];
     return hit ? hit.point : null;
   }
@@ -226,11 +235,13 @@ export class View3D {
     this.refreshFog();
     clearInterval(this.fogTimer);
     this.fogTimer = setInterval(() => this.refreshFog(), 20000);
+    clearInterval(this.retryTimer);
+    this.retryTimer = setInterval(() => this.retryTiles(), 5000);
     this.update();
     this.loop();
   }
 
-  hide() { this.running = false; clearInterval(this.fogTimer); }
+  hide() { this.running = false; clearInterval(this.fogTimer); clearInterval(this.retryTimer); }
 
   // ---------------------------------------------------------------- layer toggles (shared with the 2D map)
   applyLayerState(key) {
@@ -484,19 +495,8 @@ uniform sampler2D uFog; uniform float uFogOn; uniform float uFogOpacity; uniform
           if (!this.terrain.has(key)) this.loadTile(ring.z, x, y, ring.segs);
         }
     }
-    for (const [key, t] of this.terrain) {
-      if (!wanted.has(key)) { this.dropTile(key); continue; }
-    }
-    // hide coarse tiles fully covered by ready children
-    for (const [key, t] of this.terrain) {
-      if (!t.mesh) continue;
-      let covered = t.z < MAX_ZOOM;
-      if (covered) for (let dy = 0; dy < 2 && covered; dy++) for (let dx = 0; dx < 2 && covered; dx++) {
-        const c = this.terrain.get(`${t.z + 1}/${t.x * 2 + dx}/${t.y * 2 + dy}`);
-        if (!c || !c.ready) covered = false;
-      }
-      t.mesh.visible = !covered;
-    }
+    for (const key of [...this.terrain.keys()]) if (!wanted.has(key)) this.dropTile(key);
+    this.applyCoverage();
     // world objects by chunk: real meshes when the server publishes object chunks, else the footprint/shape fallback
     const useModels = objects.index.size > 0;
     const reach = Math.max(STRUCT_DIST, OBJ_DIST);
@@ -534,24 +534,80 @@ uniform sampler2D uFog; uniform float uFogOn; uniform float uFogOpacity; uniform
     }
   }
 
+  // Show each quadrant of a tile only while the child tile over it is not loaded.
+  applyCoverage() {
+    for (const t of this.terrain.values()) {
+      if (!t.quads) continue;
+      for (let q = 0; q < 4; q++) {
+        const c = t.z < MAX_ZOOM ? this.terrain.get(`${t.z + 1}/${t.x * 2 + (q & 1)}/${t.y * 2 + (q >> 1)}`) : null;
+        t.quads[q].visible = !(c && c.ready);
+      }
+    }
+  }
+
+  // Ask again for tiles whose last load failed, once their back-off is over (or now, with force).
+  retryTiles(keys = null, force = false) {
+    if (!this.running) return;
+    const now = performance.now();
+    for (const [key, t] of this.terrain) {
+      if (t.ready || t.loading || !t.failedAt) continue;
+      if (keys && !keys.has(key)) continue;
+      if (!force && now - t.failedAt < t.retryMs) continue;
+      this.loadTile(t.z, t.x, t.y, t.segs);
+    }
+  }
+
   async loadTile(z, x, y, segs) {
     const key = `${z}/${x}/${y}`;
-    const entry = { z, x, y, mesh: null, ready: false, heights: null, segs };
-    this.terrain.set(key, entry);
+    let entry = this.terrain.get(key);
+    if (!entry) {
+      entry = { z, x, y, mesh: null, quads: null, ready: false, heights: null, segs, loading: false, failedAt: 0, retryMs: RETRY_MS };
+      this.terrain.set(key, entry);
+    }
+    entry.loading = true;
     let heights, tex;
     try {
       [heights, tex] = await Promise.all([loadHeights(`tiles/height/${z}/${x}/${y}.png`), this.loadTexture(`tiles/map/${z}/${x}/${y}.png`)]);
-    } catch { return; }                       // not rendered (yet): the coarser ring covers it
-    if (!this.terrain.has(key)) return;        // dropped while loading
+    } catch {
+      // not rendered (yet), or caught while the server rewrote it: the coarser ring covers it
+      // meanwhile, and retryTiles asks again later
+      if (entry.failedAt) entry.retryMs = Math.min(RETRY_MAX_MS, entry.retryMs * 2);
+      entry.loading = false; entry.failedAt = performance.now();
+      return;
+    }
+    if (this.terrain.get(key) !== entry) { tex.dispose(); return; }   // dropped while loading
+    entry.loading = false; entry.failedAt = 0;
     entry.heights = heights;
     const span = TILE * metersPerPixel(z);
     const minX = -WORLD_HALF + x * span, maxZ = WORLD_HALF - y * span;
-    // segs x segs surface plus a one-cell skirt ring: the outer vertex ring sits exactly under the
+    const mat = this.groundMaterial({ map: tex, roughness: 0.95, metalness: 0 });
+    const group = new THREE.Group();
+    group.position.set(minX + span / 2, 0, -(maxZ - span / 2));
+    const quads = [];
+    for (let q = 0; q < 4; q++) {
+      const mesh = new THREE.Mesh(this.quadrantGeometry(heights, z, segs, q & 1, q >> 1), mat);
+      mesh.receiveShadow = true; mesh.castShadow = true;
+      mesh.renderOrder = z;
+      quads.push(mesh); group.add(mesh);
+    }
+    entry.mesh = group; entry.quads = quads; entry.ready = true;
+    this.scene.add(group);
+    this.applyCoverage();
+    this.scheduleUpdate();
+  }
+
+  // One quadrant (qx: 0 west, 1 east; qy: 0 north, 1 south) of a tile, in the tile's local frame.
+  quadrantGeometry(heights, z, segs, qx, qy) {
+    const span = TILE * metersPerPixel(z);
+    const half = segs / 2;
+    // half x half surface plus a one-cell skirt ring: the outer vertex ring sits exactly under the
     // edge (same x/z, a few metres lower), so the surface itself runs edge to edge and neighbouring
     // tiles meet without a trench. Heights come from the tile's own pixels; the outer half-pixel
-    // is extrapolated from the edge slope so the seam heights agree with the neighbour's.
-    const W = segs + 2;
-    const geo = new THREE.PlaneGeometry(span, span, W, W);
+    // is extrapolated from the edge slope so the seam heights agree with the neighbour's. Every
+    // quadrant has its own skirt, which also hides the crack where a hidden quadrant gives way to
+    // the finer child tile.
+    const W = half + 2;
+    const geo = new THREE.PlaneGeometry(span / 2, span / 2, W, W);
     geo.rotateX(-Math.PI / 2);
     const pos = geo.attributes.position, uvs = geo.attributes.uv;
     const nrm = new Float32Array(pos.count * 3);
@@ -561,7 +617,7 @@ uniform sampler2D uFog; uniform float uFogOn; uniform float uFogOpacity; uniform
     for (let i = 0; i < pos.count; i++) {
       const ix = i % (W + 1), iy = Math.floor(i / (W + 1));
       const inner = ix >= 1 && ix <= W - 1 && iy >= 1 && iy <= W - 1;
-      const cx = Math.min(Math.max(ix - 1, 0), segs), cy = Math.min(Math.max(iy - 1, 0), segs);
+      const cx = qx * half + Math.min(Math.max(ix - 1, 0), half), cy = qy * half + Math.min(Math.max(iy - 1, 0), half);
       const lx = cx / segs * span, lz = cy / segs * span;   // 0..span from west / from north
       const u = lx / mpp - 0.5, v = lz / mpp - 0.5;           // pixel-centre coordinates
       let h = heightAt(u, v);
@@ -576,21 +632,19 @@ uniform sampler2D uFog; uniform float uFogOn; uniform float uFogOpacity; uniform
       nrm[i * 3] = -dx / len; nrm[i * 3 + 1] = 1 / len; nrm[i * 3 + 2] = -dz / len;
     }
     geo.setAttribute('normal', new THREE.BufferAttribute(nrm, 3));
-    const mat = this.groundMaterial({ map: tex, roughness: 0.95, metalness: 0 });
-    const mesh = new THREE.Mesh(geo, mat);
-    mesh.receiveShadow = true; mesh.castShadow = true;
-    mesh.position.set(minX + span / 2, 0, -(maxZ - span / 2));
-    mesh.renderOrder = z;
-    entry.mesh = mesh; entry.ready = true;
-    this.scene.add(mesh);
-    this.scheduleUpdate();
+    return geo;
   }
 
   dropTile(key) {
     const t = this.terrain.get(key);
     if (!t) return;
     this.terrain.delete(key);
-    if (t.mesh) { this.scene.remove(t.mesh); t.mesh.geometry.dispose(); t.mesh.material.map?.dispose(); t.mesh.material.dispose(); }
+    if (t.mesh) {
+      this.scene.remove(t.mesh);
+      for (const q of t.quads) q.geometry.dispose();
+      const mat = t.quads[0].material;            // shared by the four quadrants
+      mat.map?.dispose(); mat.dispose();
+    }
   }
 
   loadTexture(url) {
