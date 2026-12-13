@@ -116,16 +116,35 @@ namespace WebMap.World
                     if (x < 0 || x >= size) continue;
                     int dx = x - cx, dy = y - cy;
                     if (dx * dx + dy * dy >= r2) continue;
-                    int i = y * size + x;
-                    if (mask[i] != 0) continue;
-                    mask[i] = 255;
-                    exploredCount++;
-                    revealed++;
-                    TileStore.OnExplored((x - half) * pixelSize, (y - half) * pixelSize);
+                    if (RevealCell(x, y)) revealed++;
                 }
             }
             if (revealed > 0) { Dirty = true; pngCache = null; }
             return revealed;
+        }
+
+        // Main thread. Reveals every cell whose centre lies inside a world rectangle. Rectangles that
+        // share edges leave no gaps between them, which discs on the 12 m grid do not guarantee.
+        public static int RevealRect(float minX, float minZ, float maxX, float maxZ)
+        {
+            int x0 = Math.Max(0, Mathf.CeilToInt(minX / pixelSize + half)), x1 = Math.Min(size - 1, Mathf.FloorToInt(maxX / pixelSize + half));
+            int y0 = Math.Max(0, Mathf.CeilToInt(minZ / pixelSize + half)), y1 = Math.Min(size - 1, Mathf.FloorToInt(maxZ / pixelSize + half));
+            int revealed = 0;
+            for (int y = y0; y <= y1; y++)
+                for (int x = x0; x <= x1; x++)
+                    if (RevealCell(x, y)) revealed++;
+            if (revealed > 0) { Dirty = true; pngCache = null; }
+            return revealed;
+        }
+
+        private static bool RevealCell(int x, int y)
+        {
+            int i = y * size + x;
+            if (mask[i] != 0) return false;
+            mask[i] = 255;
+            exploredCount++;
+            TileStore.OnExplored((x - half) * pixelSize, (y - half) * pixelSize);
+            return true;
         }
 
         // Zones the game has generated only exist where a player (or their ship) came within a few
@@ -151,8 +170,13 @@ namespace WebMap.World
                 if (!inside) continue;
                 visitedDone.Add(z);
                 zones++;
-                // a zone is 64 m centred on (x*64, y*64); a 46 m disc covers its corners
+                // a zone is 64 m centred on (x*64, y*64). The 46 m disc rounds the edge of the
+                // visited area off; the square fills the zone itself, because the discs alone leave
+                // one unexplored cell every 3 zones (centres snap to the 12 m grid 5 or 6 cells
+                // apart, and where two 6-cell gaps cross the middle cell is outside all four discs),
+                // which the 3D view drew as a lattice of black dots.
                 cells += Reveal(z.x * 64f, z.y * 64f, 46f);
+                cells += RevealRect(z.x * 64f - 32f, z.y * 64f - 32f, z.x * 64f + 32f, z.y * 64f + 32f);
             }
             if (zones > 0) ZLog.Log($"WebMap: revealed {zones} zones players had already visited ({cells} new cells)");
             return cells;
